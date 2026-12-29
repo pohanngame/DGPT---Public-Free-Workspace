@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import type { DatabaseSync } from 'node:sqlite'
 import { replaceSemester, type SemesterImport } from './catalog.ts'
-import type { SliderSubmitRequest, SyncProgress, SyncState } from './contract.ts'
+import type { SliderSubmitRequest, SyncProgress, SyncStartRequest, SyncState } from './contract.ts'
 import { parseTeacherPage } from './jw/page.ts'
 import { parseTeacherTable, type ParsedCell } from './jw/parseTable.ts'
 
 export interface JwClient {
   restoreSession?(): Promise<boolean>
+  cancelLogin?(): void
   login(
     username: string,
     password: string,
@@ -20,11 +21,8 @@ export interface JwClient {
   fetchAllTeachersTable(input: { semesterCode: string; kbjcmsid: string }): Promise<string>
 }
 
-export interface SyncStartInput {
-  semesterCode: string
-  username: string
-  password: string
-}
+export type BrowserClientFactory = () => JwClient & { close(): Promise<void> }
+export type SyncStartInput = SyncStartRequest
 
 interface SliderChallenge {
   sign: string
@@ -63,15 +61,11 @@ export function peekSyncJob(jobId: string): ActiveJob | undefined {
   return jobs.get(jobId)
 }
 
-export async function startSync(db: DatabaseSync, client: JwClient, input: SyncStartInput): Promise<SyncState> {
-  if (active && active.status === 'RUNNING') {
-    return stateOf(active)
-  }
+function createJob(semesterCode: string, username = ''): ActiveJob {
   const job: ActiveJob = {
     jobId: randomUUID(),
-    semesterCode: input.semesterCode,
-    username: input.username,
-    password: input.password,
+    semesterCode,
+    username,
     status: 'RUNNING',
     finishedColleges: 0,
     totalColleges: 0,
@@ -85,7 +79,46 @@ export async function startSync(db: DatabaseSync, client: JwClient, input: SyncS
   }
   jobs.set(job.jobId, job)
   active = job
+  return job
+}
+
+export async function startSync(db: DatabaseSync, client: JwClient, input: SyncStartInput): Promise<SyncState> {
+  if (active) return stateOf(active)
+  const job = createJob(input.semesterCode, input.username)
+  job.password = input.password
   return runLogin(db, client, job)
+}
+
+export function startBrowserSync(
+  db: DatabaseSync,
+  createClient: BrowserClientFactory,
+  semesterCode: string,
+  passwordClient?: JwClient,
+): SyncState {
+  if (active?.awaitingSlider) {
+    passwordClient?.cancelLogin?.()
+    fail(active, '已切换到浏览器登录，原滑块验证已取消')
+  }
+  if (active) return stateOf(active)
+  const job = createJob(semesterCode)
+  job.message = '请在打开的浏览器中完成学校登录和手机验证'
+  void runBrowserSync(db, createClient, job)
+  return { status: 'RUNNING', jobId: job.jobId }
+}
+
+async function runBrowserSync(db: DatabaseSync, createClient: BrowserClientFactory, job: ActiveJob): Promise<void> {
+  try {
+    const client = createClient()
+    try {
+      if (await client.login('', '') !== 'OK') throw new Error('请在浏览器中完成教务登录')
+      job.message = null
+      await fetchTables(db, client, job)
+    } finally {
+      await client.close()
+    }
+  } catch (error) {
+    fail(job, messageOf(error))
+  }
 }
 
 export function submitSlider(db: DatabaseSync, client: JwClient, jobId: string, input: SliderSubmitRequest): SyncState {
@@ -161,6 +194,9 @@ async function continueAfterSlider(
 async function fetchTables(db: DatabaseSync, client: JwClient, job: ActiveJob): Promise<void> {
   try {
     const page = parseTeacherPage(await client.fetchTeacherPage())
+    if (!page.semesters.some(semester => semester.code === job.semesterCode)) {
+      throw new Error('教务系统未提供所选学期，请重新选择学期')
+    }
     const colleges = page.colleges
     job.totalColleges = colleges.length + 1
     const byTeacher = new Map<string, { collegeCodes: string[]; cells: ParsedCell[] }>()
@@ -191,6 +227,7 @@ async function fetchTables(db: DatabaseSync, client: JwClient, job: ActiveJob): 
     }
     job.finishedColleges += 1
 
+    if (!byTeacher.size) throw new Error('未读取到任何教师，已保留原课表')
     const teachers = [...byTeacher.entries()].map(([name, teacher]) => ({
       name,
       collegeCodes: teacher.collegeCodes,
@@ -240,6 +277,7 @@ function fail(job: ActiveJob, message: string): void {
   job.message = message
   delete job.password
   job.awaitingSlider = false
+  job.slider = null
   job.currentCollege = null
   if (active === job) active = null
 }

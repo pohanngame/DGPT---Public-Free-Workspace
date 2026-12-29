@@ -23,7 +23,7 @@
 - 服务端：TypeScript、Fastify
 - 前端：Vue 3、Vite
 - 数据：SQLite 文件 `data/app.sqlite`
-- 生产依赖：`fastify`、`jpeg-js`、`vue`
+- 生产依赖：`fastify`、`jpeg-js`、`vue`、`playwright-core`
 
 ```mermaid
 flowchart LR
@@ -57,6 +57,16 @@ Vite 开发服务器默认使用 5173，并将 `/api` 代理到 3000。
 npm run build
 npm start
 ```
+
+### 学校要求手机验证时
+
+在安装了 Edge 或 Chrome 的 Windows 电脑上，用上面的生产运行命令启动本机服务，打开 `http://127.0.0.1:3000`（如改过端口，使用实际端口）。
+
+1. 点击“同步课表”，选好学期，点击“浏览器登录同步”。
+2. 在新窗口的学校官网完成登录和手机验证。仅在自己的电脑上选择信任浏览器。
+3. 保持新窗口打开，直到工作台显示同步结果。关闭窗口会中断正在进行的验证或读取。
+
+浏览器使用独立的用户目录，学校的登录状态和信任记录可能会保留在本机。工作台不读取日常浏览器的登录状态。Docker 和远程访问不提供这个本机登录入口。
 
 ### Docker
 
@@ -98,8 +108,10 @@ docker compose ps
 | GET / PUT | `/api/settings` | 查询或更新设置 |
 | POST | `/api/programs/import` | 导入专业文本 |
 | POST | `/api/common-free` | 查询教师公共空闲 |
-| POST | `/api/sync/start` | 启动同步 |
+| POST | `/api/sync/start` | 使用教务账号和密码启动同步 |
+| GET | `/api/sync/browser-available` | 查询本机浏览器登录是否可用 |
+| POST | `/api/sync/browser` | 提交 `semesterCode`，在本机浏览器登录并同步 |
 | POST | `/api/sync/slider` | 提交滑块轨迹 |
 | GET | `/api/sync/:jobId` | 查询同步进度 |
 
-同步请求必须同时携带教务账号与密码，二者只在本次请求内使用：密码不入库，服务端也不保存凭据，不会回落到环境变量。缺少任意一项直接返回 422。
+`/api/sync/start` 必须同时携带教务账号与密码，缺少任意一项返回 422。密码不入库，服务端不会从环境变量读取凭据。浏览器同步只提交学期，账号、密码和短信验证码均在学校官网输入。两种方式共用同步进度接口。

@@ -114,12 +114,125 @@ test('login posts the cipher form and then requests sso.jsp', async () => {
   }
 })
 
+test('a successful slider followed by a 200 login response still opens SSO and carries the session', async () => {
+  const services: (string | null)[] = []
+  const site = await listen((req, res, url) => {
+    switch (url.pathname) {
+      case '/authserver/login':
+        services.push(url.searchParams.get('service'))
+        return res.end(req.method === 'GET' ? casForm() : '<html>success</html>')
+      case '/authserver/checkNeedCaptcha.htl': return res.end('true')
+      case '/authserver/common/openSliderCaptcha.htl': return res.end(JSON.stringify({ salt: SALT }))
+      case '/authserver/common/verifySliderCaptcha.htl': return res.end('{"errorCode":1}')
+      case '/jsxsd/sso.jsp':
+        res.setHeader('Set-Cookie', 'JSESSIONID=assigned')
+        return res.end('<script>window.location.href="/jsxsd/framework/xsMain.jsp"</script>')
+      case '/jsxsd/framework/xsMain.jsp': return res.end('main')
+      case '/jsxsd/kbcx/kbxx_teacher':
+        return res.end(req.headers.cookie === 'JSESSIONID=assigned' ? '<select name="xnxqh"></select>' : '<title>登录</title>')
+      default: res.writeHead(404).end()
+    }
+  })
+  try {
+    const client = createJwClient({ casBaseUrl: site.origin, jwBaseUrl: site.origin })
+    await client.login('user', 'pw')
+    assert.equal(await client.submitSlider('job', { canvasWidth: 300, move: 50, tracks: [] }), 'OK')
+    assert.match(await client.fetchTeacherPage(), /xnxqh/)
+    assert.deepEqual(services, Array(2).fill(site.origin + '/jsxsd/sso.jsp'))
+  } finally {
+    await site.close()
+  }
+})
+
+test('CAS uses the registered service, upgrades ticket callbacks and stops foreign redirects', async () => {
+  const service = 'http://jw.dgpt.edu.cn/jsxsd/sso.jsp'
+  const original = globalThis.fetch
+  const requests: string[] = []
+  globalThis.fetch = (async (input, init) => {
+    const url = new URL(String(input))
+    requests.push(url.href)
+    let response: Response
+    if (url.pathname === '/authserver/login') {
+      assert.equal(url.searchParams.get('service'), service)
+      response = init?.method === 'POST' ? Response.redirect(service + '?ticket=example-error') : new Response(casForm())
+    } else if (url.pathname === '/authserver/checkNeedCaptcha.htl') {
+      response = new Response('false')
+    } else {
+      assert.equal(init?.method, 'GET')
+      response = Response.redirect('https://untrusted.example/redirect')
+    }
+    Object.defineProperty(response, 'url', { value: url.href })
+    return response
+  }) as typeof fetch
+  try {
+    const client = createJwClient({ casBaseUrl: 'https://authserver.dgpt.edu.cn', jwBaseUrl: 'https://jw.dgpt.edu.cn' })
+    await assert.rejects(client.login('user', 'pw'), /跳转地址异常/)
+    assert.equal(requests.at(-1), 'https://jw.dgpt.edu.cn/jsxsd/sso.jsp?ticket=example-error')
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test('a CAS phone verification redirect requires interactive browser login', async () => {
+  const site = await listen((req, res, url) => {
+    if (url.pathname === '/authserver/login' && req.method === 'GET') return res.end(casForm())
+    if (url.pathname === '/authserver/checkNeedCaptcha.htl') return res.end('false')
+    if (url.pathname === '/authserver/login') {
+      res.writeHead(302, { Location: '/authserver/reAuthCheck/reAuthLoginView.do?ticket=private' }).end()
+      return
+    }
+    res.writeHead(404).end()
+  })
+  try {
+    const client = createJwClient({ casBaseUrl: site.origin, jwBaseUrl: site.origin })
+    await assert.rejects(client.login('user', 'pw'), { message: '学校要求手机验证，请使用浏览器登录同步' })
+  } finally {
+    await site.close()
+  }
+})
+
+test('HTTP 200 login forms are rejected during CAS, teacher page and table reads', async () => {
+  const site = await listen((req, res, url) => {
+    if (url.pathname === '/authserver/login') return res.end(casForm('private-error'))
+    if (url.pathname === '/authserver/checkNeedCaptcha.htl') return res.end('false')
+    res.end('<title>登录</title><form id="loginForm">private-error</form>')
+  })
+  try {
+    const client = createJwClient({ casBaseUrl: site.origin, jwBaseUrl: site.origin })
+    await assert.rejects(client.login('user', 'pw'), (error: Error) => {
+      assert.match(error.message, /认证|登录/)
+      assert.doesNotMatch(error.message, /private-error|user|pw/)
+      return true
+    })
+    await assert.rejects(client.fetchTeacherPage(), /登录/)
+    await assert.rejects(client.fetchAllTeachersTable({ semesterCode: '2026-2027-1', kbjcmsid: 'k1' }), /登录/)
+  } finally {
+    await site.close()
+  }
+})
+
+test('rejects expired and malformed table responses but accepts a legitimate empty college', async () => {
+  let html = '<script>top.location.href="/authserver/login"</script>'
+  const site = await listen((_req, res) => { res.end(html) })
+  try {
+    const client = createJwClient({ jwBaseUrl: site.origin })
+    const college = { semesterCode: '2026-2027-1', kbjcmsid: 'k1', collegeCode: '0100' }
+    await assert.rejects(client.fetchCollegeTable(college), /登录/)
+    html = '<html><table>系统维护中</table></html>'
+    await assert.rejects(client.fetchAllTeachersTable(college), /课表/)
+    html = '<p>暂无数据</p>'
+    assert.equal(await client.fetchCollegeTable(college), html)
+  } finally {
+    await site.close()
+  }
+})
+
 test('fetchCollegeTable posts skyx and refuses an empty college code', async () => {
   let body = ''
   const jw = await listen(async (req, res, url) => {
     if (url.pathname === '/jsxsd/kbcx/kbxx_teacher_ifr' && req.method === 'POST') {
       body = await readBody(req)
-      res.end('<table></table>')
+      res.end('<table id="kbtable"></table>')
       return
     }
     res.writeHead(404)
@@ -136,7 +249,7 @@ test('fetchCollegeTable posts skyx and refuses an empty college code', async () 
       kbjcmsid: 'k1',
       collegeCode: '0100',
     })
-    assert.equal(html, '<table></table>')
+    assert.equal(html, '<table id="kbtable"></table>')
     const form = new URLSearchParams(body)
     assert.equal(form.get('skyx'), '0100')
     assert.equal(form.get('xnxqh'), '2025-2026-1')
@@ -148,7 +261,7 @@ test('fetchCollegeTable posts skyx and refuses an empty college code', async () 
       semesterCode: '2025-2026-1',
       kbjcmsid: 'k1',
     })
-    assert.equal(allSchool, '<table></table>')
+    assert.equal(allSchool, '<table id="kbtable"></table>')
     const allForm = new URLSearchParams(body)
     assert.equal(allForm.get('skyx'), '')
     assert.equal(allForm.get('xnxqh'), '2025-2026-1')
@@ -197,7 +310,7 @@ test('submitSlider posts only sign and reports a rejected verify', async () => {
     res.end(JSON.stringify(bodies.length === 1 ? { errorCode: 1 } : { errorCode: 0, errorMsg: 'off' }))
   })
   try {
-    const client = createJwClient({ casBaseUrl: cas.origin, jwBaseUrl: 'http://127.0.0.1:1' })
+    const client = createJwClient({ casBaseUrl: cas.origin, jwBaseUrl: cas.origin })
     const opened = await client.login('user', 'pw')
     assert.notEqual(opened, 'OK')
     const move = { canvasWidth: 280, move: 40, tracks: [{ a: 1, b: 2, c: 3 }] }
@@ -213,6 +326,26 @@ test('submitSlider posts only sign and reports a rejected verify', async () => {
     assert.equal(form.get('captcha'), null)
   } finally {
     await cas.close()
+  }
+})
+
+test('cancelling a pending login prevents submission of an old slider', async () => {
+  let posts = 0
+  const site = await listen((req, res, url) => {
+    if (req.method === 'POST') posts++
+    if (url.pathname === '/authserver/login') return res.end(casForm())
+    if (url.pathname === '/authserver/checkNeedCaptcha.htl') return res.end('true')
+    if (url.pathname === '/authserver/common/openSliderCaptcha.htl') return res.end(JSON.stringify({ salt: SALT }))
+    res.writeHead(404).end()
+  })
+  try {
+    const client = createJwClient({ casBaseUrl: site.origin, jwBaseUrl: site.origin })
+    assert.notEqual(await client.login('user', 'pw'), 'OK')
+    client.cancelLogin?.()
+    await assert.rejects(client.submitSlider('job', { canvasWidth: 300, move: 50, tracks: [] }), /slider challenge is missing/)
+    assert.equal(posts, 0)
+  } finally {
+    await site.close()
   }
 })
 
@@ -271,6 +404,14 @@ test('slider sign uses a 16-byte salt when safeSecure is present but not 16 byte
       res.end(JSON.stringify({ errorCode: 1 }))
       return
     }
+    if (url.pathname === '/authserver/login' && req.method === 'POST') {
+      res.writeHead(302, { Location: '/jsxsd/framework/xsMain.jsp' }).end()
+      return
+    }
+    if (url.pathname === '/jsxsd/framework/xsMain.jsp') {
+      res.end('main')
+      return
+    }
     res.writeHead(404)
     res.end()
   })
@@ -278,7 +419,7 @@ test('slider sign uses a 16-byte salt when safeSecure is present but not 16 byte
     const fixedRandom = (length: number) => (length === 64 ? 'P'.repeat(64) : 'I'.repeat(length))
     const client = createJwClient({
       casBaseUrl: cas.origin,
-      jwBaseUrl: 'http://127.0.0.1:1',
+      jwBaseUrl: cas.origin,
       sliderRandom: fixedRandom,
     })
     const opened = await client.login('user', 'pw')
@@ -312,7 +453,7 @@ test('teacher page follows 302 cookies and two clients do not share a jar', asyn
         res.end()
         return
       }
-      res.end('<html>teachers</html>')
+      res.end('<select name="xnxqh"></select>')
       return
     }
     if (url.pathname === '/jsxsd/kbcx/kbxx_teacher_ifr') {
@@ -327,7 +468,7 @@ test('teacher page follows 302 cookies and two clients do not share a jar', asyn
           return
         }
       }
-      res.end('<table>ok</table>')
+      res.end('<table id="kbtable">ok</table>')
       return
     }
     res.writeHead(404)
@@ -336,13 +477,13 @@ test('teacher page follows 302 cookies and two clients do not share a jar', asyn
   try {
     const first = createJwClient({ casBaseUrl: 'http://127.0.0.1:1', jwBaseUrl: jw.origin })
     const html = await first.fetchTeacherPage()
-    assert.equal(html, '<html>teachers</html>')
+    assert.equal(html, '<select name="xnxqh"></select>')
     const table = await first.fetchCollegeTable({
       semesterCode: '2025-2026-1',
       kbjcmsid: 'k1',
       collegeCode: '0100',
     })
-    assert.equal(table, '<table>ok</table>')
+    assert.equal(table, '<table id="kbtable">ok</table>')
     const second = createJwClient({ casBaseUrl: 'http://127.0.0.1:1', jwBaseUrl: jw.origin })
     await second.fetchTeacherPage()
     const teacherHits = seen.filter((item) => item.path === '/jsxsd/kbcx/kbxx_teacher')
@@ -447,7 +588,7 @@ test('failed non-slider login clears any pending slider form', async () => {
     const client = createJwClient({ casBaseUrl: cas.origin, jwBaseUrl: 'http://127.0.0.1:1' })
     await client.login('user', 'pw')
     needSlider = false
-    await assert.rejects(client.login('user', 'pw'), /credentials rejected/)
+    await assert.rejects(client.login('user', 'pw'), /登录失败/)
     await assert.rejects(
       client.submitSlider('job', { canvasWidth: 280, move: 40, tracks: [{ a: 1, b: 2, c: 3 }] }),
       /slider challenge is missing/,

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { buildApp } from '../src/app.ts'
+import { buildApp, type BuildAppOptions } from '../src/app.ts'
 import { openDatabase } from '../src/db.ts'
 import type { JwClient } from '../src/sync.ts'
 import { peekSyncJob, resetSyncJobs } from '../src/sync.ts'
@@ -60,11 +60,11 @@ function fakeClient(pages: {
   }
 }
 
-async function withApp(client: JwClient, run: (app: ReturnType<typeof buildApp>, db: ReturnType<typeof openDatabase>) => Promise<void>) {
+async function withApp(client: JwClient, run: (app: ReturnType<typeof buildApp>, db: ReturnType<typeof openDatabase>) => Promise<void>, options: BuildAppOptions = {}) {
   resetSyncJobs()
   const dir = mkdtempSync(join(tmpdir(), 'common-free-sync-'))
   const db = openDatabase(join(dir, 'app.sqlite'))
-  const app = buildApp(db, { jwClient: client })
+  const app = buildApp(db, { jwClient: client, ...options })
   try {
     await run(app, db)
   } finally {
@@ -87,6 +87,114 @@ async function waitUntilSettled(app: ReturnType<typeof buildApp>, jobId: string)
   }
   throw new Error(`job ${jobId} did not settle: ${progress?.status ?? 'missing'}`)
 }
+
+const browserRequest = {
+  method: 'POST' as const, url: '/api/sync/browser', payload: { semesterCode: SEMESTER },
+  headers: { host: '127.0.0.1:3001', origin: 'http://127.0.0.1:3001' },
+}
+
+test('only same-origin local JSON requests can open the browser', async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {} })
+  let opened = false
+  await withApp(client, async app => {
+    assert.deepEqual((await app.inject('/api/sync/browser-available')).json(), { available: true })
+    for (const request of [
+      { remoteAddress: '192.0.2.1' }, { headers: { host: 'elsewhere.example' } },
+      { headers: { ...browserRequest.headers, origin: 'http://127.0.0.1:3002' } },
+      { headers: { ...browserRequest.headers, origin: 'null' } },
+    ]) assert.equal((await app.inject({ ...browserRequest, ...request })).statusCode, 403)
+    for (const payload of [{ semesterCode: ' ' }, { semesterCode: SEMESTER, password: 'secret' }]) {
+      assert.equal((await app.inject({ ...browserRequest, payload })).statusCode, 422)
+    }
+    assert.equal(opened, false)
+  }, { browserClient: () => { opened = true; throw new Error('unexpected browser launch') } })
+  await withApp(client, async app => {
+    assert.deepEqual((await app.inject('/api/sync/browser-available')).json(), { available: false })
+    assert.equal((await app.inject(browserRequest)).statusCode, 403)
+  })
+})
+
+test('browser sync returns immediately, shares the active job and closes after importing', { timeout: 3000 }, async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  let release!: (value: 'OK') => void
+  client.login = () => new Promise(resolve => { release = resolve })
+  let closed = 0
+  await withApp(client, async app => {
+    const started = (await app.inject(browserRequest)).json()
+    assert.equal(started.status, 'RUNNING')
+    const progress = await app.inject('/api/sync/' + started.jobId)
+    assert.match(progress.json().message, /手机验证/)
+    assert.deepEqual((await app.inject(browserRequest)).json(), started)
+    assert.deepEqual((await app.inject({
+      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
+    })).json(), started)
+    release('OK')
+    const done = await waitUntilSettled(app, started.jobId)
+    assert.equal(done.status, 'DONE')
+    assert.equal(done.teacherCount, 1)
+    assert.equal(done.message, null)
+    assert.equal(closed, 1)
+  }, { browserClient: () => ({ ...client, async close() { closed++ } }) })
+})
+
+test('switching from a pending slider to browser login cancels the old challenge', async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  const browser = { ...client, async close() {} }
+  let cancelled = false
+  client.login = async () => ({ code: 'NEED_SLIDER', sign: 'sign', bg: 'bg', piece: 'piece', y: 0 })
+  client.cancelLogin = () => { cancelled = true }
+  await withApp(client, async app => {
+    const pending = (await app.inject({
+      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
+    })).json()
+    assert.equal(pending.status, 'NEED_SLIDER')
+    const started = (await app.inject(browserRequest)).json()
+    assert.equal(started.status, 'RUNNING')
+    assert.equal(cancelled, true)
+    assert.equal(peekSyncJob(pending.jobId)?.slider, null)
+    assert.equal(peekSyncJob(pending.jobId)?.password, undefined)
+    assert.equal(peekSyncJob(pending.jobId)?.status, 'FAILED')
+    assert.equal((await app.inject({
+      method: 'POST', url: '/api/sync/slider', payload: { jobId: pending.jobId, canvasWidth: 300, move: 30, tracks: [] },
+    })).statusCode, 409)
+    assert.equal((await waitUntilSettled(app, started.jobId)).status, 'DONE')
+  }, { browserClient: () => browser })
+})
+
+test('an unavailable semester fails before reading or importing tables', async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  await withApp(client, async app => {
+    const started = await app.inject({ ...browserRequest, payload: { semesterCode: '2099-2100-1' } })
+    const result = await waitUntilSettled(app, started.json().jobId)
+    assert.equal(result.status, 'FAILED')
+    assert.match(result.message ?? '', /学期/)
+    assert.deepEqual(client.tablesFetched, [])
+  }, { browserClient: () => ({ ...client, async close() {} }) })
+})
+
+test('closed browser and empty tables both fail safely without replacing prior data', async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  let closed = 0
+  await withApp(client, async (app, db) => {
+    const started = await app.inject({
+      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
+    })
+    assert.equal((await waitUntilSettled(app, started.json().jobId)).status, 'DONE')
+    client.fetchAllTeachersTable = async () => collegeTable()
+    for (const message of [/关闭/, /教师/]) {
+      const response = await app.inject({ ...browserRequest, headers: { host: 'localhost:3001' } })
+      const result = await waitUntilSettled(app, response.json().jobId)
+      assert.equal(result.status, 'FAILED')
+      assert.match(result.message ?? '', message)
+    }
+    assert.equal(closed, 2)
+    assert.ok(db.prepare('SELECT 1 FROM semester_teachers WHERE semester_code = ?').get(SEMESTER))
+  }, { browserClient: () => ({
+    ...client,
+    async login() { if (!closed) throw new Error('窗口已关闭'); return 'OK' },
+    async close() { closed++ },
+  }) })
+})
 
 test('two colleges write both college links in one replace', async () => {
   const client = fakeClient({

@@ -9,7 +9,8 @@ type Teacher = { name: string; pinyinInitials: string; colleges: College[]; prog
 type Cell = { dayOfWeek: number; slotCode: string; level: Level; busyCount: number; occupancies: { teacherName: string; courseName: string; occupancyText: string }[] }
 type Result = { missingImport: boolean; cells: Cell[]; absentTeachers: string[]; semesterCode: string; week: number }
 type Preset = { id?: string; name: string; teacherNames: string[] }
-type Progress = { status: string; currentCollege: string | null; finishedColleges: number; totalColleges: number; semesterCode: string; teacherCount: number; message: string; jobId?: string }
+type Progress = { status: string; currentCollege: string | null; finishedColleges: number; totalColleges: number; semesterCode: string; teacherCount: number; message: string | null; jobId?: string }
+const browserAvailable = ref(false)
 const semesters = ref<Semester[]>([]), semester = ref(''), week = ref(1), teacherQuery = ref(''), teacherHits = ref<Teacher[]>([]), highlighted = ref(0), selected = ref<string[]>([]), presets = ref<Preset[]>([])
 const result = ref<Result | null>(null), filter = ref<Level | 'ALL'>('ALL'), selectedCell = ref<Cell | null>(null), drawer = ref<'cell' | 'college' | null>(null), semesterMenu = ref(false), syncModal = ref(false), importModal = ref(false), missingModal = ref(false), error = ref('')
 const username = ref(''), password = ref(''), syncBusy = ref(false), syncProgress = ref<Progress | null>(null), syncError = ref(''), slider = ref<any>(null), move = ref(0), sliderTrack = ref<HTMLElement | null>(null), sliderDragging = ref(false), sliderStartX = ref(0), sliderStartY = ref(0), sliderLastAt = ref(0), sliderPoints = ref<{ a: number; b: number; c: number }[]>([]), programText = ref(''), importResult = ref<any>(null), colleges = ref<College[]>([]), allTeachers = ref<Teacher[]>([]), collegeSearch = ref(''), collegeTeacherQuery = ref(''), collegeProgram = ref(''), programAssignment = ref(''), savingProgram = ref(false), presetName = ref(''), savingPreset = ref(false), theme = ref<'light' | 'dark'>('light')
@@ -50,13 +51,72 @@ function toggleCollegeTeacher(name: string) { if (selected.value.includes(name))
 function resetSync() { syncGeneration += 1; if (pollTimer !== undefined) { clearInterval(pollTimer); pollTimer = undefined }; syncBusy.value = false; syncProgress.value = null; syncError.value = ''; slider.value = null; sliderDragging.value = false; sliderPoints.value = []; move.value = 0 }
 function closeSync() { resetSync(); syncModal.value = false }
 function closeModalBackdrop() { if (syncModal.value) closeSync(); if (presetsModal.value) closePresetsModal(); importModal.value = false; missingModal.value = false }
-function openSync() { resetSync(); missingModal.value = false; syncModal.value = true }
-async function startSync() { if (syncBusy.value) return; if (pollTimer !== undefined) { clearInterval(pollTimer); pollTimer = undefined } syncBusy.value = true; syncProgress.value = null; syncError.value = ''; const generation = syncGeneration; try { const body: { semesterCode: string; username?: string; password?: string } = { semesterCode: semester.value }; if (typeof username.value === 'string' && username.value.trim() && typeof password.value === 'string' && password.value.trim()) { body.username = username.value; body.password = password.value } const r = await api.post<any>('/api/sync/start', body); if (generation !== syncGeneration) return; if (r.status === 'NEED_SLIDER') { slider.value = r; move.value = 0; sliderPoints.value = [] } else watchSync(r.jobId) } catch (e) { if (generation !== syncGeneration) return; syncError.value = (e as Error).message; syncBusy.value = false } }
+async function openSync() {
+  resetSync()
+  missingModal.value = false
+  syncModal.value = true
+  browserAvailable.value = false
+  const generation = syncGeneration
+  const support = await api.get<{ available: boolean }>('/api/sync/browser-available').catch(() => null)
+  if (generation === syncGeneration) browserAvailable.value = support?.available === true
+}
+async function startSync(method: 'browser' | 'account') {
+  if (syncBusy.value || (method === 'browser' && !browserAvailable.value)) return
+  if (method === 'account' && (!username.value.trim() || !password.value.trim())) {
+    syncError.value = '请输入教务账号和密码'
+    return
+  }
+  resetSync()
+  syncBusy.value = true
+  const generation = syncGeneration
+  try {
+    const semesterCode = semester.value
+    const r = method === 'browser'
+      ? await api.post<any>('/api/sync/browser', { semesterCode })
+      : await api.post<any>('/api/sync/start', { semesterCode, username: username.value, password: password.value })
+    if (generation !== syncGeneration) return
+    if (r.status === 'NEED_SLIDER') slider.value = r
+    else watchSync(r.jobId)
+  } catch (e) {
+    if (generation !== syncGeneration) return
+    syncError.value = (e as Error).message
+    syncBusy.value = false
+  }
+}
 function sliderPointerDown(e: PointerEvent) { if (!sliderTrack.value) return; e.preventDefault(); sliderDragging.value = true; sliderStartX.value = e.clientX; sliderStartY.value = e.clientY; sliderLastAt.value = Date.now(); sliderPoints.value = [{ a: 0, b: 0, c: 0 }]; move.value = 0; sliderTrack.value.setPointerCapture(e.pointerId) }
 function sliderPointerMove(e: PointerEvent) { if (!sliderDragging.value || !sliderTrack.value) return; const now = Date.now(); const distance = Math.max(0, Math.min(e.clientX - sliderStartX.value, sliderTrack.value.clientWidth)); move.value = distance; sliderPoints.value.push({ a: distance, b: e.clientY - sliderStartY.value, c: now - sliderLastAt.value }); sliderLastAt.value = now }
 function sliderPointerUp() { sliderDragging.value = false }
 async function submitSlider() { if (!slider.value || !sliderTrack.value) return; syncError.value = ''; const canvasWidth = sliderTrack.value.clientWidth; const tracks = sliderPoints.value.map(point => { const round = (value: number) => { const rounded = Math.round(value); return Object.is(rounded, -0) ? 0 : rounded }; return { a: round(point.a), b: round(point.b), c: round(point.c) } }); const finalMove = tracks.length ? tracks[tracks.length - 1].a : 0; const generation = syncGeneration; try { const r = await api.post<any>('/api/sync/slider', { jobId: slider.value.jobId, canvasWidth, move: finalMove, tracks }); if (generation !== syncGeneration) return; slider.value = null; watchSync(r.jobId) } catch (e) { if (generation !== syncGeneration) return; syncError.value = (e as Error).message } }
-function watchSync(jobId: string) { const generation = syncGeneration; if (pollTimer !== undefined) clearInterval(pollTimer); const timer = window.setInterval(async () => { try { const progress = await api.get<Progress>(`/api/sync/${jobId}`); if (generation !== syncGeneration || pollTimer !== timer) return; syncProgress.value = progress; if (progress.status === 'DONE' || progress.status === 'FAILED') { clearInterval(timer); if (pollTimer === timer) pollTimer = undefined; syncBusy.value = false; if (progress.status === 'FAILED') syncError.value = progress.message === 'error' ? '滑块未通过，请再拖一次' : progress.message || '同步失败'; if (progress.status === 'DONE') { const refreshedSemesters = await api.get<Semester[]>('/api/semesters'); if (generation !== syncGeneration) return; semesters.value = refreshedSemesters; if (teacherQuery.value.trim()) searchTeachers(); if (drawer.value === 'college') await loadCollegeTeachers(); if (generation !== syncGeneration) return; await query(); if (generation !== syncGeneration) return } } } catch (e) { if (generation === syncGeneration && (pollTimer === timer || pollTimer === undefined)) syncError.value = (e as Error).message } }, 800); pollTimer = timer }
+function watchSync(jobId: string) {
+  const generation = syncGeneration
+  if (pollTimer !== undefined) clearInterval(pollTimer)
+  const timer = window.setInterval(async () => {
+    try {
+      const progress = await api.get<Progress>(`/api/sync/${jobId}`)
+      if (generation !== syncGeneration || pollTimer !== timer) return
+      syncProgress.value = progress
+      if (progress.status !== 'DONE' && progress.status !== 'FAILED') return
+      clearInterval(timer)
+      pollTimer = undefined
+      syncBusy.value = false
+      if (progress.status === 'FAILED') {
+        syncError.value = progress.message === 'error' ? '滑块未通过，请再拖一次' : progress.message || '同步失败'
+        return
+      }
+      const refreshedSemesters = await api.get<Semester[]>('/api/semesters')
+      if (generation !== syncGeneration) return
+      semesters.value = refreshedSemesters
+      if (teacherQuery.value.trim()) searchTeachers()
+      if (drawer.value === 'college') await loadCollegeTeachers()
+      if (generation === syncGeneration && selected.value.length) await query()
+    } catch (e) {
+      if (generation !== syncGeneration || (pollTimer !== timer && pollTimer !== undefined)) return
+      if (pollTimer === timer) resetSync()
+      syncError.value = (e as Error).message
+    }
+  }, 800)
+  pollTimer = timer
+}
 async function importPrograms() { try { importResult.value = await api.post<any>('/api/programs/import', { text: programText.value }) } catch (e) { error.value = (e as Error).message } }
 async function saveProgram() { const program = programAssignment.value.trim(); if (!program || !selectedCollegeTeachers.value.length) return; savingProgram.value = true; const college = collegeName(selectedCollegeTeachers.value[0]); try { await api.post('/api/programs/import', { text: selectedCollegeTeachers.value.map(t => `${t.name},${college},${program}`).join('\n') }); selectedCollegeTeachers.value.forEach(t => { t.programName = program }); programAssignment.value = '' } catch (e) { error.value = (e as Error).message } finally { savingProgram.value = false } }
 async function clearProgram() { if (!selectedCollegeTeachers.value.length) return; savingProgram.value = true; const college = collegeName(selectedCollegeTeachers.value[0]); try { await api.post('/api/programs/import', { text: selectedCollegeTeachers.value.map(t => `${t.name},${college},`).join('\n') }); selectedCollegeTeachers.value.forEach(t => { t.programName = null }) } catch (e) { error.value = (e as Error).message } finally { savingProgram.value = false } }
@@ -92,7 +152,37 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
     <Transition name="slide"><aside v-if="drawer==='college'" class="drawer college-drawer" aria-label="学院教师选择"><div class="college-header"><button class="icon-close" aria-label="关闭" @click="drawer=null">×</button><div class="drawer-eyebrow">教师筛选</div><h2>按学院/专业选人</h2><label class="field"><span>学院</span><select v-model="collegeSearch" @change="loadCollegeTeachers"><option value="">选择学院</option><option v-for="college in colleges" :key="college.code" :value="college.code">{{college.name}}</option></select></label><label v-if="collegeSearch" class="field"><span>专业名称</span><select v-model="collegeProgram"><option value="">全部专业</option><option v-for="program in programOptions" :key="program.name" :value="program.name">{{program.name}}（{{program.count}} 人）</option></select><small v-if="!programOptions.length" class="field-hint">该学院还没有专业数据，可在下方勾选教师后设置专业</small></label><label v-if="collegeSearch" class="field"><span>教师姓名</span><input v-model="collegeTeacherQuery" type="search" placeholder="搜索已加载教师"/></label><div class="list-actions"><button class="text-button" @click="selectAllCollegeTeachers">全选当前列表</button><button class="text-button" @click="clearCollegeTeachers">清空当前列表</button></div></div><div class="teacher-check-list"><div class="teacher-card-grid"><label v-for="teacher in filteredTeachers" :key="teacher.name" class="teacher-check"><input type="checkbox" :checked="selected.includes(teacher.name)" @change="toggleCollegeTeacher(teacher.name)"/><span>{{teacher.name}}</span><small>{{teacherSubtitle(teacher)}}</small></label></div><p v-if="collegeSearch&&!filteredTeachers.length" class="quiet">没有匹配教师</p><p v-if="!collegeSearch" class="quiet">先选择学院</p></div><div class="drawer-footer"><span>{{selectedCollegeTeachers.length}} 位已选</span><div class="program-assignment"><label>设为专业</label><input v-model="programAssignment" :disabled="!selectedCollegeTeachers.length" placeholder="专业名称" list="program-options"/><datalist id="program-options"><option v-for="program in programOptions" :key="program.name" :value="program.name"></option></datalist><button class="button secondary" :disabled="!selectedCollegeTeachers.length||!programAssignment.trim()||savingProgram" @click="saveProgram">保存专业</button><button class="button secondary" :disabled="!selectedCollegeTeachers.length||savingProgram" @click="clearProgram">清除专业</button></div><button class="button primary" @click="drawer=null">完成</button></div></aside></Transition>
     <div v-if="syncModal||importModal||missingModal||presetsModal" class="modal-backdrop" @click.self="closeModalBackdrop"><section v-if="presetsModal" class="modal presets-dialog"><button class="icon-close" aria-label="关闭" @click="closePresetsModal">×</button><div class="drawer-eyebrow">常用分组</div><h2>管理分组</h2><div v-if="presets.length" class="preset-list"><div v-for="preset in presets" :key="preset.id || preset.name" class="preset-list-row"><div class="preset-list-main"><b>{{preset.name}}</b><span class="preset-list-count">{{preset.teacherNames.length}} 人</span><p>{{memberPreview(preset)}}</p></div><button class="preset-list-delete" :aria-label="`删除分组${preset.name}`" @click="deletePreset(preset)">删除</button></div></div><p v-else class="preset-list-empty">还没有保存过分组</p><div v-if="deletedPreset" class="preset-undo" role="status"><span>已删除「{{deletedPreset.name}}」</span><button @click="undoDeletePreset">撤销</button></div><button class="button secondary modal-primary" @click="closePresetsModal">关闭</button></section>
       <section v-else-if="missingModal" class="modal"><button class="icon-close" aria-label="关闭" @click="missingModal=false">×</button><div class="modal-icon">!</div><h2>这个学期还没有课表</h2><p>同步该学期课表后即可查询空闲时段。</p><button class="button primary modal-primary" @click="openSync">同步 {{semester}}</button></section>
-      <section v-else-if="syncModal" class="modal sync-dialog"><button class="icon-close" aria-label="关闭" @click="closeSync">×</button><div class="drawer-eyebrow">课表同步</div><h2>同步课表</h2><template v-if="!syncBusy && !syncProgress"><label class="field modal-field"><span>学期</span><select v-model="semester"><option v-for="s in semesters" :key="s.code" :value="s.code">{{s.label}} · {{s.synced?'已同步':'未同步'}}</option></select></label><label class="field modal-field"><span>教务账号</span><input v-model="username" autocomplete="username" placeholder="教务账号（仅本次同步使用）"/></label><label class="field modal-field"><span>教务密码</span><input v-model="password" type="password" autocomplete="current-password" placeholder="教务密码（仅本次同步使用，不落库）"/></label><p v-if="syncError" class="notice error-notice modal-error" role="alert">{{syncError}}</p><button class="button primary modal-primary" :disabled="syncBusy" @click="startSync">{{syncBusy ? '正在同步…' : '立即同步'}}</button></template><template v-else><div v-if="slider" class="slider-form"><p>请按页面提示完成教务验证</p><div ref="sliderTrack" class="slider-track" :class="{dragging:sliderDragging}" @pointerdown="sliderPointerDown" @pointermove="sliderPointerMove" @pointerup="sliderPointerUp" @pointercancel="sliderPointerUp"><img class="slider-background" draggable="false" @dragstart.prevent :src="`data:image/png;base64,${slider.backgroundBase64}`" alt="滑块验证背景"/><img class="slider-piece" draggable="false" @dragstart.prevent :style="{transform:`translateX(${move}px)`}" :src="`data:image/png;base64,${slider.pieceBase64}`" alt="滑块验证拼图"/></div><div class="slider-hint">按住小图向右拖动，与缺口对齐后提交。</div><button class="button primary modal-primary" @click="submitSlider">提交滑块</button></div><div v-else class="sync-progress"><template v-if="syncProgress?.status !== 'DONE' && syncProgress?.status !== 'FAILED'"><div class="spinner"></div><b>{{syncProgress?.currentCollege ? `正在同步：${syncProgress.currentCollege} (${syncProgress.finishedColleges}/${syncProgress.totalColleges})` : '正在连接教务系统…'}}</b><div class="progress-track"><span :style="{width:`${syncProgress?.totalColleges ? syncProgress.finishedColleges/syncProgress.totalColleges*100 : 4}%`}"></span></div></template><p v-if="syncProgress?.status==='DONE'" class="sync-success" role="status">✅ {{syncProgress.semesterCode}} 学期同步成功！共更新 {{syncProgress.teacherCount}} 位教师课表</p><p v-if="syncProgress?.status==='DONE' && syncError" class="sync-failure" role="alert">{{syncError}}</p><p v-else-if="syncProgress?.status==='FAILED'" class="sync-failure" role="alert">{{syncError || '同步失败'}}</p></div><button v-if="syncProgress?.status==='FAILED'" class="button primary modal-primary" @click="syncBusy=false;syncProgress=null">重试</button><button v-else-if="syncProgress?.status==='DONE'" class="button secondary modal-primary" @click="closeSync">完成</button></template></section>
+      <section v-else-if="syncModal" class="modal sync-dialog" role="dialog" aria-modal="true" aria-labelledby="sync-title">
+        <button class="icon-close" aria-label="关闭" @click="closeSync">×</button>
+        <div class="drawer-eyebrow">课表同步</div>
+        <h2 id="sync-title">同步课表</h2>
+        <template v-if="!syncBusy && !syncProgress">
+          <label class="field modal-field"><span>学期</span><select v-model="semester" name="semester"><option v-for="s in semesters" :key="s.code" :value="s.code">{{s.label}} · {{s.synced?'已同步':'未同步'}}</option></select></label>
+          <p v-if="syncError" class="sync-failure" role="alert">{{syncError}}</p>
+          <template v-if="browserAvailable">
+            <button class="button primary modal-primary" aria-describedby="browser-hint" @click="startSync('browser')">浏览器登录同步</button>
+            <p id="browser-hint" class="browser-hint">在学校官网完成手机验证。仅在个人电脑上选择“信任此浏览器”。</p>
+            <div class="sync-divider">或使用教务账号登录</div>
+          </template>
+          <label class="field modal-field"><span>教务账号</span><input v-model="username" name="username" :spellcheck="false" autocomplete="username" placeholder="教务账号（仅本次同步使用）"/></label>
+          <label class="field modal-field"><span>教务密码</span><input v-model="password" name="password" type="password" autocomplete="current-password" placeholder="教务密码（仅本次同步使用，不落库）"/></label>
+          <button class="button modal-primary" :class="browserAvailable ? 'secondary' : 'primary'" @click="startSync('account')">{{ browserAvailable ? '账号登录同步' : '立即同步' }}</button>
+        </template>
+        <template v-else>
+          <div v-if="slider" class="slider-form"><p>请按页面提示完成教务验证</p><div ref="sliderTrack" class="slider-track" :class="{dragging:sliderDragging}" @pointerdown="sliderPointerDown" @pointermove="sliderPointerMove" @pointerup="sliderPointerUp" @pointercancel="sliderPointerUp"><img class="slider-background" draggable="false" @dragstart.prevent :src="`data:image/png;base64,${slider.backgroundBase64}`" alt="滑块验证背景"/><img class="slider-piece" draggable="false" @dragstart.prevent :style="{transform:`translateX(${move}px)`}" :src="`data:image/png;base64,${slider.pieceBase64}`" alt="滑块验证拼图"/></div><div class="slider-hint">按住小图向右拖动，与缺口对齐后提交。</div><p v-if="syncError" class="sync-failure" role="alert">{{syncError}}</p><button class="button primary modal-primary" @click="submitSlider">提交滑块</button></div>
+          <div v-else class="sync-progress">
+            <template v-if="syncProgress?.status !== 'DONE' && syncProgress?.status !== 'FAILED'">
+              <div class="spinner"></div>
+              <b role="status">{{syncProgress?.currentCollege ? `正在同步：${syncProgress.currentCollege} (${syncProgress.finishedColleges}/${syncProgress.totalColleges})` : syncProgress?.message || '正在连接教务系统…'}}</b>
+              <div class="progress-track"><span :style="{width:`${syncProgress?.totalColleges ? syncProgress.finishedColleges/syncProgress.totalColleges*100 : 4}%`}"></span></div>
+            </template>
+            <p v-if="syncProgress?.status==='DONE'" class="sync-success" role="status">✅ {{syncProgress.semesterCode}} 学期同步成功！共更新 {{syncProgress.teacherCount}} 位教师课表</p>
+            <p v-if="syncError" class="sync-failure" role="alert">{{syncError}}</p>
+          </div>
+          <button v-if="syncProgress?.status==='FAILED'" class="button primary modal-primary" @click="resetSync">重试</button>
+          <button v-else-if="syncProgress?.status==='DONE'" class="button secondary modal-primary" @click="closeSync">完成</button>
+        </template>
+      </section>
       <section v-else class="modal import-dialog"><button class="icon-close" aria-label="关闭" @click="importModal=false">×</button><div class="drawer-eyebrow">专业信息</div><h2>导入专业</h2><template v-if="!importResult"><label class="field"><span>名单文件</span><input type="file" accept=".csv,.txt,.tsv" @change="readImportFile"/></label><label class="field"><span>名单</span><textarea v-model="programText" rows="8" placeholder="每行可写 姓名,专业 或 姓名,学院,专业，使用 Tab 也可以"></textarea></label><button class="button primary modal-primary" @click="importPrograms">匹配并保存</button></template><div v-else class="import-summary"><div class="match-count"><b>{{importResult.matched}}</b><span>条匹配成功</span></div><p>未匹配姓名：{{importResult.unmatchedNames?.join('、') || '无'}}</p><p v-if="importResult.collegeMismatchNames?.length">学院不匹配：{{importResult.collegeMismatchNames.join('、')}}</p><button class="button primary modal-primary" @click="importModal=false">完成</button></div></section>
     </div>
   </main>

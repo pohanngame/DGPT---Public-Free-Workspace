@@ -28,7 +28,52 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
   const casBase = () => trimSlash(options.casBaseUrl ?? process.env.JW_BASE_URL ?? 'https://authserver.dgpt.edu.cn')
   const jwBase = () => trimSlash(options.jwBaseUrl ?? process.env.JW_JW_BASE_URL ?? 'https://jw.dgpt.edu.cn')
 
+  async function completeLogin(url: string, body: URLSearchParams): Promise<'OK'> {
+    const jw = new URL(jwBase())
+    const cas = new URL(casBase())
+    const sso = new URL('/jsxsd/sso.jsp', jw)
+    let response = await send(cookies, url, { method: 'POST', body, referer: url, timeoutMs })
+    let triedSso = false
+    for (let hop = 0; hop < 10; hop++) {
+      let target = response.headers.get('location')
+      if (isRedirect(response.status) && target) {
+        await response.body?.cancel()
+      } else {
+        if (response.status !== 200) throw httpError(response.status)
+        const html = await response.text()
+        if (isLoginPage(html)) throw new Error('统一认证未完成，请检查账号和密码或到学校官网完成验证后重试')
+        target = scriptRedirect(html)
+        if (!target) {
+          const current = new URL(url)
+          if (current.origin === jw.origin && current.pathname.startsWith('/jsxsd/')) return 'OK'
+          if (triedSso) throw new Error('教务系统登录未完成，请重新登录')
+          target = sso.href
+        }
+      }
+      const next = new URL(target, url)
+      if (next.protocol === 'http:' && next.host === jw.host) next.protocol = jw.protocol
+      if (next.origin !== cas.origin && next.origin !== jw.origin) throw new Error('教务登录跳转地址异常')
+      if (next.pathname === '/authserver/reAuthCheck/reAuthLoginView.do') {
+        throw new Error('学校要求手机验证，请使用浏览器登录同步')
+      }
+      if (/\/error(?:[./]|$)/i.test(next.pathname) || next.searchParams.has('error')) {
+        throw new Error('统一认证登录失败，请检查账号和密码')
+      }
+      if (next.href === sso.href) triedSso = true
+      url = next.href
+      response = await send(cookies, url, { timeoutMs })
+    }
+    throw new Error('教务登录重定向次数过多，请稍后重试')
+  }
+
+  function cancelLogin(): void {
+    pendingLogin = null
+    sliderKey = ''
+    cookies.length = 0
+  }
+
   return {
+    cancelLogin,
     async restoreSession() {
       if (!options.cookieCachePath) return false
       try {
@@ -48,7 +93,11 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
       return false
     },
     async login(username, password) {
-      const loginUrl = `${casBase()}/authserver/login`
+      cancelLogin()
+      // 学校 sso.jsp 注册的 CAS service 为 HTTP，实际回跳时使用 HTTPS。
+      const service = new URL('/jsxsd/sso.jsp', jwBase())
+      if (service.hostname === 'jw.dgpt.edu.cn') service.protocol = 'http:'
+      const loginUrl = `${casBase()}/authserver/login?service=${encodeURIComponent(service.href)}`
       const opened = await send(cookies, loginUrl, { timeoutMs })
       const html = opened.status === 200 ? await opened.text() : await finishRedirect(cookies, opened, loginUrl, timeoutMs)
       const form = findLoginForm(html)
@@ -70,7 +119,6 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
       const check = await send(cookies, checkUrl, { timeoutMs })
       const checkBody = (await check.text()).trim()
       if (captchaRequired(checkBody)) {
-        sliderKey = ''
         const openedSlider = await openSlider(cookies, casBase(), timeoutMs, (key) => {
           sliderKey = key
         })
@@ -78,22 +126,7 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
         return openedSlider
       }
 
-      sliderKey = ''
-      try {
-        const posted = await send(cookies, loginUrl, { method: 'POST', body, referer: loginUrl, timeoutMs })
-        const location = posted.headers.get('location')
-        if (location?.includes('error')) throw new Error('credentials rejected')
-        const chain = isRedirect(posted.status) && location ? new URL(location, loginUrl).toString() : `${jwBase()}/jsxsd/sso.jsp`
-        const landed = isRedirect(posted.status)
-          ? await followResponse(cookies, posted, loginUrl, timeoutMs)
-          : await follow(cookies, chain, timeoutMs)
-        if (!new URL(landed.url).pathname.startsWith('/jsxsd/')) {
-          await follow(cookies, `${jwBase()}/jsxsd/sso.jsp`, timeoutMs)
-        }
-        return 'OK'
-      } finally {
-        pendingLogin = null
-      }
+      return completeLogin(loginUrl, body)
     },
 
     async submitSlider(_jobId, move) {
@@ -110,21 +143,14 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
         const response = await send(cookies, url, {
           method: 'POST',
           body,
-          referer: `${casBase()}/authserver/login`,
+          referer: attempt?.url,
           timeoutMs,
         })
         if (response.status !== 200) throw httpError(response.status)
         const json = (await response.json()) as { errorCode?: number; errorMsg?: string; message?: string }
         if (json.errorCode !== 1) return { code: 'SLIDER_FAILED', message: json.errorMsg || json.message || 'slider rejected' }
         if (!attempt) throw new Error('login form is missing')
-        const posted = await send(cookies, attempt.url, { method: 'POST', body: attempt.body, referer: attempt.url, timeoutMs })
-        const location = posted.headers.get('location')
-        if (location?.includes('error')) throw new Error('credentials rejected')
-        const landed = isRedirect(posted.status) && location
-          ? await followResponse(cookies, posted, attempt.url, timeoutMs)
-          : { url: `${jwBase()}/jsxsd/sso.jsp`, status: posted.status }
-        if (!new URL(landed.url).pathname.startsWith('/jsxsd/')) await follow(cookies, `${jwBase()}/jsxsd/sso.jsp`, timeoutMs)
-        return 'OK'
+        return await completeLogin(attempt.url, attempt.body)
       } finally {
         pendingLogin = null
         sliderKey = ''
@@ -135,7 +161,8 @@ export function createJwClient(options: JwClientOptions = {}): JwClient {
       const base = jwBase()
       await followGet(cookies, `${base}/jsxsd/framework/xsMain.jsp`, timeoutMs)
       const html = await followGet(cookies, `${base}/jsxsd/kbcx/kbxx_teacher`, timeoutMs)
-      if (validTeacherPage(html)) await saveCookies(options.cookieCachePath, cookies, base)
+      checkTeacherPage(html)
+      await saveCookies(options.cookieCachePath, cookies, base)
       return html
     },
 
@@ -158,7 +185,19 @@ async function postTeacherTable(
   kbjcmsid: string,
   skyx: string,
 ): Promise<string> {
-  const body = new URLSearchParams({
+  const body = teacherTableForm(semesterCode, kbjcmsid, skyx)
+  const response = await send(cookies, `${jwBase}/jsxsd/kbcx/kbxx_teacher_ifr`, {
+    method: 'POST',
+    body,
+    referer: `${jwBase}/jsxsd/kbcx/kbxx_teacher`,
+    timeoutMs,
+  })
+  const html = await finishRedirect(cookies, response, `${jwBase}/jsxsd/kbcx/kbxx_teacher_ifr`, timeoutMs)
+  return checkTeacherTable(html, skyx)
+}
+
+export function teacherTableForm(semesterCode: string, kbjcmsid: string, skyx: string): URLSearchParams {
+  return new URLSearchParams({
     xnxqh: semesterCode,
     kbjcmsid,
     skyx,
@@ -171,35 +210,24 @@ async function postTeacherTable(
     jc1: '',
     jc2: '',
   })
-  const response = await send(cookies, `${jwBase}/jsxsd/kbcx/kbxx_teacher_ifr`, {
-    method: 'POST',
-    body,
-    referer: `${jwBase}/jsxsd/kbcx/kbxx_teacher`,
-    timeoutMs,
-  })
-  return finishRedirect(cookies, response, `${jwBase}/jsxsd/kbcx/kbxx_teacher_ifr`, timeoutMs)
+}
+
+export function checkTeacherPage(html: string): void {
+  checkSession(html)
+  if (!validTeacherPage(html)) throw new Error('教师课表页缺少学期选项，请检查教务系统访问权限或页面是否变更')
+}
+
+export function checkTeacherTable(html: string, skyx: string): string {
+  checkSession(html)
+  const hasTable = /<table\b[^>]*\sid=["']?kbtable(?=["'\s>])[^>]*>.*?<\/table>/is.test(html)
+  const emptyCollege = skyx && /(?:^|>)\s*(?:暂无|没有|未查询到|未查到|无)(?:符合条件的|相关)?(?:数据|记录|课表)[！!。]?\s*(?:<|$)/.test(html)
+  if (!hasTable && !emptyCollege) throw new Error('教务系统未返回有效的教师课表，请稍后重试')
+  return html
 }
 
 async function followGet(cookies: StoredCookie[], url: string, timeoutMs: number): Promise<string> {
   const response = await send(cookies, url, { timeoutMs })
   return finishRedirect(cookies, response, url, timeoutMs)
-}
-
-async function followResponse(
-  cookies: StoredCookie[],
-  first: Response,
-  url: string,
-  timeoutMs: number,
-): Promise<{ url: string; status: number }> {
-  const location = first.headers.get('location')
-  if (isRedirect(first.status) && location) {
-    await first.text().catch(() => undefined)
-    return follow(cookies, new URL(location, url).toString(), timeoutMs)
-  }
-  const html = await finishRedirect(cookies, first, url, timeoutMs)
-  const target = scriptRedirect(html)
-  const next = target ? new URL(target, url).toString() : url
-  return target ? follow(cookies, next, timeoutMs) : { url, status: 200 }
 }
 
 async function finishRedirect(
@@ -264,33 +292,6 @@ function aesKey(salt: string, piece: string): string {
   const decoded = Buffer.from(piece, 'base64')
   if (decoded.length < 16 || decoded.toString('base64') !== piece) return ''
   return decoded.subarray(decoded.length - 16).toString('latin1')
-}
-
-async function follow(
-  cookies: StoredCookie[],
-  start: string,
-  timeoutMs: number,
-): Promise<{ url: string; status: number }> {
-  let url = start
-  let previous: string | null = null
-  for (let hop = 0; hop <= 10; hop++) {
-    const response = await send(cookies, url, { timeoutMs })
-    const location = response.headers.get('location')
-    let next: string | null = null
-    if (isRedirect(response.status) && location) {
-      next = new URL(location, url).toString()
-    } else {
-      const html = await response.text()
-      if (response.status !== 200) throw httpError(response.status)
-      const target = scriptRedirect(html)
-      if (!target) return { url, status: response.status }
-      next = new URL(target, url).toString()
-    }
-    if (next === url && next === previous) return { url, status: response.status }
-    previous = url
-    url = next
-  }
-  throw new Error('redirect chain too long')
 }
 
 async function send(
@@ -361,8 +362,17 @@ function isStoredCookie(value: unknown): value is StoredCookie {
   return typeof cookie.name === 'string' && typeof cookie.value === 'string' && typeof cookie.domain === 'string' && typeof cookie.hostOnly === 'boolean'
 }
 
+function isLoginPage(html: string): boolean {
+  return /<title\b[^>]*>\s*(?:登录|统一身份认证平台)\s*<\/title>|<form\b[^>]*\bid=["']loginForm["']|\bid=["']pwdEncryptSalt["']/i.test(html)
+}
+
+function checkSession(html: string): void {
+  const redirect = /\blocation(?:\.href\s*=|\s*=|\.replace\s*\()\s*["'][^"']*\/(?:authserver\/login|jsxsd\/(?:sso\.jsp|login)|Logon\.do)/i
+  if (isLoginPage(html) || redirect.test(html)) throw new Error('教务系统登录已失效，请重新登录后同步')
+}
+
 function validTeacherPage(html: string): boolean {
-  return /<select\b[^>]*(?:name|id)=["']xnxqh["']/i.test(html) && !/<title\b[^>]*>\s*登录\s*<\/title>/i.test(html)
+  return /<select\b[^>]*\b(?:name|id)\s*=\s*(?:["']xnxqh["']|xnxqh(?=[\s>]))/i.test(html) && !isLoginPage(html)
 }
 
 async function saveCookies(path: string | undefined, cookies: StoredCookie[], base: string): Promise<void> {

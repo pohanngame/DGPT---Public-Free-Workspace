@@ -51,8 +51,11 @@ export interface Settings {
   currentWeek: number
 }
 
-export interface SyncStartRequest {
+export interface BrowserSyncRequest {
   semesterCode: string
+}
+
+export interface SyncStartRequest extends BrowserSyncRequest {
   username: string
   password: string
 }
@@ -161,6 +164,8 @@ export interface CommonFreeApi {
   getSettings(): Promise<Settings>
   updateSettings(input: { week1Monday: string | null }): Promise<Settings>
   startSync(input: SyncStartRequest): Promise<SyncState>
+  browserSyncAvailable(): Promise<{ available: boolean }>
+  startBrowserSync(input: BrowserSyncRequest): Promise<SyncState>
   submitSlider(jobId: string, input: SliderSubmitRequest): Promise<SyncState>
   getSync(jobId: string): Promise<SyncProgress>
   importPrograms(input: ProgramImportRequest): Promise<ProgramImportResult>

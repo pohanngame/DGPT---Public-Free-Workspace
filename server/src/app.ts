@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import Fastify, { type FastifyInstance } from 'fastify'
+import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify'
 import {
   CatalogError,
   createPresetGroup,
@@ -14,7 +14,7 @@ import {
 } from './catalog.ts'
 import { queryCommonFree } from './commonFree.ts'
 import type { CommonFreeQuery, SliderSubmitRequest } from './contract.ts'
-import { getSync, startSync, submitSlider, type JwClient } from './sync.ts'
+import { getSync, startBrowserSync, startSync, submitSlider, type BrowserClientFactory, type JwClient } from './sync.ts'
 
 interface ErrorBody {
   error: {
@@ -46,6 +46,14 @@ function detailsOf(error: unknown): unknown {
 export interface BuildAppOptions {
   now?: () => Date
   jwClient?: JwClient
+  browserClient?: BrowserClientFactory
+}
+
+function localBrowserRequest(request: FastifyRequest): boolean {
+  const { host, origin } = request.headers
+  return ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.ip)
+    && /^(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(host ?? '')
+    && (origin === undefined || origin === 'http://' + host)
 }
 
 export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): FastifyInstance {
@@ -152,6 +160,22 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
       week: body.week,
       teacherNames: body.teacherNames,
     })
+  })
+
+  app.get('/api/sync/browser-available', async request => ({
+    available: !!options.browserClient && localBrowserRequest(request),
+  }))
+
+  app.post<{ Body: { semesterCode?: unknown } }>('/api/sync/browser', async (request, reply) => {
+    if (!options.browserClient || !localBrowserRequest(request)) {
+      return reply.code(403).send(errorBody('FORBIDDEN', '仅支持在本机工作台打开浏览器同步'))
+    }
+    const semesterCode = request.body?.semesterCode
+    if (!/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '') ||
+        typeof semesterCode !== 'string' || !semesterCode.trim() || Object.keys(request.body).length !== 1) {
+      return reply.code(422).send(errorBody('VALIDATION_ERROR', '请仅提交学期代码'))
+    }
+    return startBrowserSync(db, options.browserClient, semesterCode.trim(), options.jwClient)
   })
 
   app.post<{

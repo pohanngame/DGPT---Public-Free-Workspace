@@ -4,6 +4,7 @@ import { buildApp } from './app.ts'
 import { openDatabase } from './db.ts'
 import { readEnvLocal } from './envFile.ts'
 import { createJwClient } from './jw/client.ts'
+import { browserSyncAvailable, createBrowserJwClient } from './jw/browser.ts'
 
 readEnvLocal()
 const port = Number(process.env.PORT ?? 3000)
@@ -12,7 +13,11 @@ const file = join(process.cwd(), 'data', 'app.sqlite')
 mkdirSync(dirname(file), { recursive: true })
 
 const db = openDatabase(file)
-const app = buildApp(db, { jwClient: createJwClient({ cookieCachePath: join(process.cwd(), '.jw_cookie_cache.json') }) })
+const app = buildApp(db, {
+  jwClient: createJwClient({ cookieCachePath: join(process.cwd(), '.jw_cookie_cache.json') }),
+  browserClient: (host === '127.0.0.1' || host === 'localhost') && browserSyncAvailable()
+    ? createBrowserJwClient : undefined,
+})
 const dist = join(process.cwd(), 'dist')
 
 app.get('/*', async (request, reply) => {
