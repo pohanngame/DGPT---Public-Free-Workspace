@@ -9,6 +9,8 @@ import { browserSyncAvailable, createBrowserJwClient } from './jw/browser.ts'
 readEnvLocal()
 const port = Number(process.env.PORT ?? 3000)
 const host = process.env.HOST ?? '127.0.0.1'
+const schoolEndpoints = (!process.env.JW_BASE_URL || process.env.JW_BASE_URL.replace(/\/+$/, '') === 'https://authserver.dgpt.edu.cn')
+  && (!process.env.JW_JW_BASE_URL || process.env.JW_JW_BASE_URL.replace(/\/+$/, '') === 'https://jw.dgpt.edu.cn')
 const file = join(process.cwd(), 'data', 'app.sqlite')
 mkdirSync(dirname(file), { recursive: true })
 
@@ -17,6 +19,7 @@ const app = buildApp(db, {
   jwClient: createJwClient({ cookieCachePath: join(process.cwd(), '.jw_cookie_cache.json') }),
   browserClient: (host === '127.0.0.1' || host === 'localhost') && browserSyncAvailable()
     ? createBrowserJwClient : undefined,
+  browserAccountLogin: schoolEndpoints,
 })
 const dist = join(process.cwd(), 'dist')
 

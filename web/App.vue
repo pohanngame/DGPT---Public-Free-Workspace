@@ -11,6 +11,7 @@ type Result = { missingImport: boolean; cells: Cell[]; absentTeachers: string[];
 type Preset = { id?: string; name: string; teacherNames: string[] }
 type Progress = { status: string; currentCollege: string | null; finishedColleges: number; totalColleges: number; semesterCode: string; teacherCount: number; message: string | null; jobId?: string }
 const browserAvailable = ref(false)
+const browserAccountLogin = ref(false)
 const semesters = ref<Semester[]>([]), semester = ref(''), week = ref(1), teacherQuery = ref(''), teacherHits = ref<Teacher[]>([]), highlighted = ref(0), selected = ref<string[]>([]), presets = ref<Preset[]>([])
 const result = ref<Result | null>(null), filter = ref<Level | 'ALL'>('ALL'), selectedCell = ref<Cell | null>(null), drawer = ref<'cell' | 'college' | null>(null), semesterMenu = ref(false), syncModal = ref(false), importModal = ref(false), missingModal = ref(false), error = ref('')
 const username = ref(''), password = ref(''), syncBusy = ref(false), syncProgress = ref<Progress | null>(null), syncError = ref(''), slider = ref<any>(null), move = ref(0), sliderTrack = ref<HTMLElement | null>(null), sliderDragging = ref(false), sliderStartX = ref(0), sliderStartY = ref(0), sliderLastAt = ref(0), sliderPoints = ref<{ a: number; b: number; c: number }[]>([]), programText = ref(''), importResult = ref<any>(null), colleges = ref<College[]>([]), allTeachers = ref<Teacher[]>([]), collegeSearch = ref(''), collegeTeacherQuery = ref(''), collegeProgram = ref(''), programAssignment = ref(''), savingProgram = ref(false), presetName = ref(''), savingPreset = ref(false), theme = ref<'light' | 'dark'>('light')
@@ -49,7 +50,7 @@ async function openCollegePicker() { drawer.value = 'college'; await loadCollege
 async function loadCollegeTeachers() { if (!collegeSearch.value) { allTeachers.value = []; return } try { const pages: Teacher[] = []; let page = 1; for (;;) { const r = await api.get<{ data?: Teacher[]; pagination?: { totalPages?: number } }>(`/api/teachers?collegeCode=${encodeURIComponent(collegeSearch.value)}&page=${page}&pageSize=200`); pages.push(...(r.data || [])); if (page >= (r.pagination?.totalPages || 1)) break; page += 1 } allTeachers.value = pages; if (collegeProgram.value && !pages.some(t => t.programName === collegeProgram.value)) collegeProgram.value = '' } catch (e) { error.value = (e as Error).message } }
 function toggleCollegeTeacher(name: string) { if (selected.value.includes(name)) removeTeacher(name); else selected.value.push(name) }
 function resetSync() { syncGeneration += 1; if (pollTimer !== undefined) { clearInterval(pollTimer); pollTimer = undefined }; syncBusy.value = false; syncProgress.value = null; syncError.value = ''; slider.value = null; sliderDragging.value = false; sliderPoints.value = []; move.value = 0 }
-function closeSync() { resetSync(); syncModal.value = false }
+function closeSync() { resetSync(); password.value = ''; syncModal.value = false }
 function closeModalBackdrop() { if (syncModal.value) closeSync(); if (presetsModal.value) closePresetsModal(); importModal.value = false; missingModal.value = false }
 async function openSync() {
   resetSync()
@@ -57,8 +58,10 @@ async function openSync() {
   syncModal.value = true
   browserAvailable.value = false
   const generation = syncGeneration
-  const support = await api.get<{ available: boolean }>('/api/sync/browser-available').catch(() => null)
-  if (generation === syncGeneration) browserAvailable.value = support?.available === true
+  const support = await api.get<{ available: boolean; browserAccountLogin?: boolean }>('/api/sync/browser-available').catch(() => null)
+  if (generation !== syncGeneration) return
+  browserAvailable.value = support?.available === true
+  browserAccountLogin.value = browserAvailable.value && support?.browserAccountLogin !== false
 }
 async function startSync(method: 'browser' | 'account') {
   if (syncBusy.value || (method === 'browser' && !browserAvailable.value)) return
@@ -71,9 +74,11 @@ async function startSync(method: 'browser' | 'account') {
   const generation = syncGeneration
   try {
     const semesterCode = semester.value
-    const r = method === 'browser'
-      ? await api.post<any>('/api/sync/browser', { semesterCode })
-      : await api.post<any>('/api/sync/start', { semesterCode, username: username.value, password: password.value })
+    const pending = method === 'browser'
+      ? api.post<any>('/api/sync/browser', { semesterCode })
+      : api.post<any>('/api/sync/start', { semesterCode, username: username.value, password: password.value })
+    password.value = ''
+    const r = await pending
     if (generation !== syncGeneration) return
     if (r.status === 'NEED_SLIDER') slider.value = r
     else watchSync(r.jobId)
@@ -163,10 +168,11 @@ onUnmounted(() => { window.removeEventListener('keydown', keydown); clearTimeout
             <button class="button primary modal-primary" aria-describedby="browser-hint" @click="startSync('browser')">浏览器登录同步</button>
             <p id="browser-hint" class="browser-hint">在学校官网完成手机验证。仅在个人电脑上选择“信任此浏览器”。</p>
             <div class="sync-divider">或使用教务账号登录</div>
+            <p v-if="browserAccountLogin" id="account-hint" class="browser-hint">账号登录会在同一专用浏览器中自动提交。账号和密码仅交给本机和学校官网。如需验证，请在官网完成。</p>
           </template>
           <label class="field modal-field"><span>教务账号</span><input v-model="username" name="username" :spellcheck="false" autocomplete="username" placeholder="教务账号（仅本次同步使用）"/></label>
           <label class="field modal-field"><span>教务密码</span><input v-model="password" name="password" type="password" autocomplete="current-password" placeholder="教务密码（仅本次同步使用，不落库）"/></label>
-          <button class="button modal-primary" :class="browserAvailable ? 'secondary' : 'primary'" @click="startSync('account')">{{ browserAvailable ? '账号登录同步' : '立即同步' }}</button>
+          <button class="button modal-primary" :class="browserAvailable ? 'secondary' : 'primary'" :aria-describedby="browserAccountLogin ? 'account-hint' : undefined" @click="startSync('account')">{{ browserAvailable ? '账号登录同步' : '立即同步' }}</button>
         </template>
         <template v-else>
           <div v-if="slider" class="slider-form"><p>请按页面提示完成教务验证</p><div ref="sliderTrack" class="slider-track" :class="{dragging:sliderDragging}" @pointerdown="sliderPointerDown" @pointermove="sliderPointerMove" @pointerup="sliderPointerUp" @pointercancel="sliderPointerUp"><img class="slider-background" draggable="false" @dragstart.prevent :src="`data:image/png;base64,${slider.backgroundBase64}`" alt="滑块验证背景"/><img class="slider-piece" draggable="false" @dragstart.prevent :style="{transform:`translateX(${move}px)`}" :src="`data:image/png;base64,${slider.pieceBase64}`" alt="滑块验证拼图"/></div><div class="slider-hint">按住小图向右拖动，与缺口对齐后提交。</div><p v-if="syncError" class="sync-failure" role="alert">{{syncError}}</p><button class="button primary modal-primary" @click="submitSlider">提交滑块</button></div>

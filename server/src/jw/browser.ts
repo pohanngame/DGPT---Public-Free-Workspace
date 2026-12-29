@@ -1,13 +1,52 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
-import { chromium, type BrowserContext } from 'playwright-core'
+import { chromium, type BrowserContext, type Page } from 'playwright-core'
 import type { JwClient } from '../sync.ts'
 import { checkTeacherPage, checkTeacherTable, teacherTableForm } from './client.ts'
 
 const JW = 'https://jw.dgpt.edu.cn'
 const TEACHER_PAGE = JW + '/jsxsd/kbcx/kbxx_teacher'
 const LOGIN_TIMEOUT = 300_000
+const CAS = 'https://authserver.dgpt.edu.cn/authserver/login'
+const SERVICE = 'http://jw.dgpt.edu.cn/jsxsd/sso.jsp'
+const PASSWORD_LOGIN = `${CAS}?service=${encodeURIComponent(SERVICE)}&renew=true`
+
+class LoginError extends Error {}
+
+async function submitAccount(page: Page, username: string, password: string): Promise<void> {
+  const unavailable = new LoginError('无法打开新的学校账号登录表单，请改用浏览器登录同步')
+  if (!username || !password || page.url() !== PASSWORD_LOGIN) throw unavailable
+  // 固定在当前文档的表单上，页面跳转后不可重新定位到其他站点并填写。
+  const form = await page.$('form#pwdFromId')
+  if (!form) throw unavailable
+  const { action, method } = await form.evaluate(element => {
+    const form = element as HTMLFormElement
+    return { action: form.action, method: form.method }
+  })
+  const target = new URL(action)
+  if (page.url() !== PASSWORD_LOGIN || target.origin + target.pathname !== CAS || method !== 'post' ||
+    target.username || target.password || target.searchParams.getAll('service').some(service => service !== SERVICE)) {
+    throw unavailable
+  }
+  const submitted = await form.evaluate((element, input) => {
+    const form = element as HTMLFormElement
+    if (!form.isConnected || form.ownerDocument.URL !== input.url || form.action !== input.action || form.method !== 'post') return false
+    const account = form.querySelector<HTMLInputElement>('input#username[name="username"]')
+    const secret = form.querySelector<HTMLInputElement>('input[type="password"][name="passwordText"]')
+    const submit = form.querySelector<HTMLAnchorElement>('a#login_submit')
+    if (!account || !secret || !submit || account.form !== form || secret.form !== form ||
+      !account.getClientRects().length || !secret.getClientRects().length || !submit.getClientRects().length) return false
+    form.autocomplete = 'off'
+    account.autocomplete = 'off'
+    secret.autocomplete = 'off'
+    account.value = input.username
+    secret.value = input.password
+    submit.click()
+    return true
+  }, { username, password, url: PASSWORD_LOGIN, action })
+  if (!submitted) throw unavailable
+}
 
 function installedBrowser(): string | undefined {
   if (os.platform() !== 'win32' || !process.env.LOCALAPPDATA) return
@@ -51,7 +90,7 @@ export function createBrowserJwClient(): JwClient & { close(): Promise<void> } {
   }
 
   return {
-    async login() {
+    async login(username, password) {
       const executablePath = installedBrowser()
       const local = process.env.LOCALAPPDATA
       if (!executablePath || !local) throw new Error('浏览器登录需要在 Windows 本机安装 Edge 或 Chrome')
@@ -65,12 +104,29 @@ export function createBrowserJwClient(): JwClient & { close(): Promise<void> } {
       const page = context.pages()[0] ?? await context.newPage().catch(() => { throw new Error('无法打开教务登录页面') })
       try {
         const deadline = Date.now() + LOGIN_TIMEOUT
-        await page.goto(JW + '/jsxsd/sso.jsp', { waitUntil: 'commit', timeout: 30_000 })
-        await page.waitForURL(url => url.origin === JW && (
+        const accountLogin = Boolean(username || password)
+        if (accountLogin) {
+          await page.goto(PASSWORD_LOGIN, { waitUntil: 'load', timeout: 30_000 })
+          await submitAccount(page, username, password)
+        } else {
+          await page.goto(JW + '/jsxsd/sso.jsp', { waitUntil: 'commit', timeout: 30_000 })
+        }
+        const timeout = Math.max(1, deadline - Date.now())
+        const success = page.waitForURL(url => url.origin === JW && (
           url.pathname === '/jsxsd/framework/xsMain.jsp' || url.pathname === '/jsxsd/kbcx/kbxx_teacher'
-        ), { waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now()) })
+        ), { waitUntil: 'domcontentloaded', timeout })
+        if (accountLogin) {
+          const rejected = page.locator('form#pwdFromId #showErrorTip')
+            .filter({ hasText: /(?:账号|帐号|用户名|密码|学号|工号).*(?:错误|不正确|有误|不存在|锁定|失效)|invalid (?:username|password|credentials)/i })
+            .waitFor({ state: 'visible', timeout })
+            .then(() => { throw new LoginError('学校认证失败，请检查账号或密码及账号状态') })
+          await Promise.race([success, rejected])
+        } else {
+          await success
+        }
         return 'OK'
       } catch (error) {
+        if (error instanceof LoginError) throw error
         if (page.isClosed()) throw new Error('登录窗口已关闭，请重新同步')
         if (error instanceof Error && error.name === 'TimeoutError') throw new Error('浏览器登录超时，请重新同步')
         throw new Error('教务登录页面打开失败，请检查网络后重试')

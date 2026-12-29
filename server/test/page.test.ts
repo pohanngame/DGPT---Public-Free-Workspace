@@ -5,6 +5,17 @@ import { parseTeacherPage } from '../src/jw/page.ts'
 
 const fixture = readFileSync(new URL('./fixtures/teacher-page.html', import.meta.url), 'utf8')
 
+test('teacher page uses the semester id even if the select name is different', () => {
+  const html = `<select name="semester" id="xnxqh"><option value="2026-2027-1" selected>本学期</option></select>
+<select name="kbjcmsid"><option value="one">默认</option></select>
+<select name="skyx"><option value="c1">学院</option></select>`
+  assert.equal(parseTeacherPage(html).semesters[0]?.code, '2026-2027-1')
+})
+
+test('truncated teacher page gives a readable error instead of a select identifier', () => {
+  assert.throws(() => parseTeacherPage('<select name="xnxqh">'), /课表页.*学期/)
+})
+
 test('teacher page has 13 colleges, the sole kbjcmsid, and the current semester', () => {
   const page = parseTeacherPage(fixture)
   assert.equal(page.colleges.length, 13)

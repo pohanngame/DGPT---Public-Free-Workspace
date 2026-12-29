@@ -2,13 +2,13 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import { join } from 'node:path'
-import { test } from 'node:test'
+import { test, type TestContext } from 'node:test'
 import { chromium } from 'playwright-core'
 import { browserSyncAvailable, createBrowserJwClient } from '../src/jw/browser.ts'
 
 const jw = 'https://jw.dgpt.edu.cn/jsxsd'
 
-test('browser sync uses a dedicated profile and only reads the official site without redirects', async (t) => {
+function mockWindows(t: TestContext) {
   const home = process.env.LOCALAPPDATA
   t.after(() => {
     if (home === undefined) delete process.env.LOCALAPPDATA
@@ -20,6 +20,10 @@ test('browser sync uses a dedicated profile and only reads the official site wit
   t.mock.method(os, 'platform', () => 'win32')
   t.mock.method(fs, 'existsSync', (path: string) => path.endsWith('msedge.exe'))
   assert.equal(browserSyncAvailable(), true)
+}
+
+test('browser sync uses a dedicated profile and only reads the official site without redirects', async (t) => {
+  mockWindows(t)
   const urls: string[] = []
   let closeCount = 0
   let status = 200
@@ -74,4 +78,85 @@ test('browser sync uses a dedicated profile and only reads the official site wit
     return true
   })
   await failed.close()
+})
+
+test('password sync requires a fresh trusted CAS form and submits once, including after an earlier browser login', async (t) => {
+  mockWindows(t)
+  const cas = 'https://authserver.dgpt.edu.cn/authserver/login'
+  let action = cas
+  let redirect = ''
+  let rejected = false
+  let replacedDocument = false
+  let passwordAttempts = 0
+  let opened = ''
+  const account = { value: '', getClientRects: () => [1] }
+  const secret = { value: '', getClientRects: () => [1] }
+  const submit = { getClientRects: () => [1], click: () => { passwordAttempts++ } }
+  const form = {
+    get ownerDocument() { return { URL: replacedDocument ? 'https://untrusted.example' : opened } },
+    get action() { return action },
+    method: 'post',
+    isConnected: true,
+    querySelector(selector: string) {
+      if (selector === 'input#username[name="username"]') return account
+      if (selector === 'input[type="password"][name="passwordText"]') return secret
+      if (selector === 'a#login_submit') return submit
+      return null
+    },
+  }
+  Object.assign(account, { form })
+  Object.assign(secret, { form })
+  const page = {
+    goto: async (url: string) => { opened = url },
+    url: () => redirect || opened,
+    isClosed: () => false,
+    $: async (selector: string) => selector !== 'form#pwdFromId' ? null : ({
+      evaluate: async (fn: (element: typeof form, args: unknown) => unknown, args: unknown) => fn(form, args),
+    }),
+    waitForURL: async () => {
+      if (rejected) await new Promise(() => {})
+    },
+    locator: () => ({
+      filter: () => ({ waitFor: async () => { if (!rejected) await new Promise(() => {}) } }),
+    }),
+  }
+  t.mock.method(chromium, 'launchPersistentContext', async () => ({
+    pages: () => [page],
+    close: async () => {},
+  }))
+  async function login() {
+    const client = createBrowserJwClient()
+    try {
+      return await client.login('account', 'private')
+    } finally {
+      await client.close()
+    }
+  }
+  for (redirect of [jw + '/framework/xsMain.jsp', 'https://untrusted.example/authserver/login', cas + '?service=other']) {
+    await assert.rejects(login(), /浏览器登录/)
+  }
+  redirect = ''
+  action = 'https://untrusted.example/authserver/login'
+  await assert.rejects(login(), /浏览器登录/)
+  action = cas
+  replacedDocument = true
+  await assert.rejects(login(), /浏览器登录/)
+  assert.equal(passwordAttempts, 0)
+  assert.equal(secret.value, '')
+  replacedDocument = false
+  assert.equal(await login(), 'OK')
+  assert.equal(account.value, 'account')
+  assert.equal(secret.value, 'private')
+  const target = new URL(opened)
+  assert.equal(target.origin + target.pathname, cas)
+  assert.equal(target.searchParams.get('renew'), 'true')
+  assert.equal(target.searchParams.get('service'), 'http://jw.dgpt.edu.cn/jsxsd/sso.jsp')
+  assert.equal(passwordAttempts, 1)
+  rejected = true
+  await assert.rejects(login(), (error: Error) => {
+    assert.match(error.message, /账号或密码/)
+    assert.doesNotMatch(error.message, /account|private|https:/)
+    return true
+  })
+  assert.equal(passwordAttempts, 2)
 })

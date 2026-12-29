@@ -47,6 +47,7 @@ export interface BuildAppOptions {
   now?: () => Date
   jwClient?: JwClient
   browserClient?: BrowserClientFactory
+  browserAccountLogin?: boolean
 }
 
 function localBrowserRequest(request: FastifyRequest): boolean {
@@ -78,6 +79,9 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
 
   app.setErrorHandler((error, _request, reply) => {
     const code = codeOf(error)
+    if (code === 'CONFLICT') {
+      return reply.code(409).send(errorBody(code, error instanceof Error ? error.message : 'conflict'))
+    }
     if (code === 'VALIDATION_ERROR') {
       const message = error instanceof Error ? error.message : 'validation error'
       return reply.code(422).send(errorBody(code, message, detailsOf(error)))
@@ -162,9 +166,10 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
     })
   })
 
-  app.get('/api/sync/browser-available', async request => ({
-    available: !!options.browserClient && localBrowserRequest(request),
-  }))
+  app.get('/api/sync/browser-available', async request => {
+    const available = !!options.browserClient && localBrowserRequest(request)
+    return available && options.browserAccountLogin === false ? { available, browserAccountLogin: false } : { available }
+  })
 
   app.post<{ Body: { semesterCode?: unknown } }>('/api/sync/browser', async (request, reply) => {
     if (!options.browserClient || !localBrowserRequest(request)) {
@@ -186,7 +191,7 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
       return reply.code(500).send(errorBody('INTERNAL', 'sync client is not configured'))
     }
     const body = request.body ?? {}
-    if (typeof body.semesterCode !== 'string' || body.semesterCode.length === 0) {
+    if (typeof body.semesterCode !== 'string' || !body.semesterCode.trim()) {
       return reply.code(422).send(errorBody('VALIDATION_ERROR', 'semesterCode is required'))
     }
     const bodyUsername = typeof body.username === 'string' ? body.username.trim() : ''
@@ -195,7 +200,14 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
     if (!bodyUsername || !bodyPassword) {
       return reply.code(422).send(errorBody('VALIDATION_ERROR', 'username and password are required'))
     }
-    return startSync(db, client, { semesterCode: body.semesterCode, username: bodyUsername, password: bodyPassword })
+    const input = { semesterCode: body.semesterCode.trim(), username: bodyUsername, password: bodyPassword }
+    if (options.browserClient && options.browserAccountLogin !== false) {
+      if (!localBrowserRequest(request) || !/^application\/json(?:;|$)/i.test(request.headers['content-type'] ?? '')) {
+        return reply.code(403).send(errorBody('FORBIDDEN', '仅支持在本机工作台打开浏览器同步'))
+      }
+      return startBrowserSync(db, options.browserClient, input.semesterCode, client, input)
+    }
+    return startSync(db, client, input)
   })
 
   app.post<{
@@ -209,15 +221,7 @@ export function buildApp(db: DatabaseSync, options: BuildAppOptions = {}): Fasti
     if (typeof body.jobId !== 'string' || !isSliderMove(body)) {
       return reply.code(422).send(errorBody('VALIDATION_ERROR', 'jobId, canvasWidth, move, and tracks are required'))
     }
-    try {
-      return submitSlider(db, client, body.jobId, sliderMove(body))
-    } catch (error) {
-      if (codeOf(error) === 'CONFLICT') {
-        const message = error instanceof Error ? error.message : 'conflict'
-        return reply.code(409).send(errorBody('CONFLICT', message))
-      }
-      throw error
-    }
+    return submitSlider(db, client, body.jobId, sliderMove(body))
   })
 
   app.get<{ Params: { jobId: string } }>('/api/sync/:jobId', async (request, reply) => {

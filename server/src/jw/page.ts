@@ -69,11 +69,12 @@ function toCollege(option: SelectOption): ParsedCollege {
 function indexSelects(html: string): Map<string, SelectOption[]> {
   const selects = new Map<string, SelectOption[]>()
   for (const match of html.matchAll(SELECT_PATTERN)) {
-    const name = attr(match[1] ?? '', 'name') ?? attr(match[1] ?? '', 'id')
-    if (!name || selects.has(name)) {
-      continue
+    const attributes = match[1] ?? ''
+    const keys = [attr(attributes, 'name'), attr(attributes, 'id')]
+    const options = readSelectOptions(match[2] ?? '')
+    for (const key of keys) {
+      if (key && !selects.has(key.toLowerCase())) selects.set(key.toLowerCase(), options)
     }
-    selects.set(name, readSelectOptions(match[2] ?? ''))
   }
   return selects
 }
@@ -81,7 +82,8 @@ function indexSelects(html: string): Map<string, SelectOption[]> {
 function readOptions(selects: Map<string, SelectOption[]>, name: string): SelectOption[] {
   const options = selects.get(name)
   if (!options) {
-    throw new Error(`missing select ${name}`)
+    const field = name === 'xnxqh' ? '学期' : name === 'kbjcmsid' ? '节次模式' : '上课院系'
+    throw new Error(`教师课表页缺少${field}选项，请重新登录后同步`)
   }
   return options
 }

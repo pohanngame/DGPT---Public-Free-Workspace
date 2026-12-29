@@ -164,7 +164,7 @@ export interface CommonFreeApi {
   getSettings(): Promise<Settings>
   updateSettings(input: { week1Monday: string | null }): Promise<Settings>
   startSync(input: SyncStartRequest): Promise<SyncState>
-  browserSyncAvailable(): Promise<{ available: boolean }>
+  browserSyncAvailable(): Promise<{ available: boolean; browserAccountLogin?: boolean }>
   startBrowserSync(input: BrowserSyncRequest): Promise<SyncState>
   submitSlider(jobId: string, input: SliderSubmitRequest): Promise<SyncState>
   getSync(jobId: string): Promise<SyncProgress>

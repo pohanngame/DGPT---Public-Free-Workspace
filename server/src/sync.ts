@@ -82,8 +82,15 @@ function createJob(semesterCode: string, username = ''): ActiveJob {
   return job
 }
 
+function existingJob(job: ActiveJob, semesterCode: string, username: string): SyncState {
+  if (job.semesterCode !== semesterCode || job.username !== username) {
+    throw Object.assign(new Error('已有其他同步任务，请等待完成后重试'), { code: 'CONFLICT' })
+  }
+  return stateOf(job)
+}
+
 export async function startSync(db: DatabaseSync, client: JwClient, input: SyncStartInput): Promise<SyncState> {
-  if (active) return stateOf(active)
+  if (active) return existingJob(active, input.semesterCode, input.username)
   const job = createJob(input.semesterCode, input.username)
   job.password = input.password
   return runLogin(db, client, job)
@@ -94,23 +101,25 @@ export function startBrowserSync(
   createClient: BrowserClientFactory,
   semesterCode: string,
   passwordClient?: JwClient,
+  account?: SyncStartInput,
 ): SyncState {
-  if (active?.awaitingSlider) {
+  if (active?.awaitingSlider && (!account || active.username === account.username)) {
     passwordClient?.cancelLogin?.()
     fail(active, '已切换到浏览器登录，原滑块验证已取消')
   }
-  if (active) return stateOf(active)
-  const job = createJob(semesterCode)
-  job.message = '请在打开的浏览器中完成学校登录和手机验证'
-  void runBrowserSync(db, createClient, job)
+  const username = account?.username ?? ''
+  if (active) return existingJob(active, semesterCode, username)
+  const job = createJob(semesterCode, username)
+  job.message = account ? '正在用专用浏览器登录，如需验证请在窗口中完成' : '请在打开的浏览器中完成学校登录和手机验证'
+  void runBrowserSync(db, createClient, job, account?.password)
   return { status: 'RUNNING', jobId: job.jobId }
 }
 
-async function runBrowserSync(db: DatabaseSync, createClient: BrowserClientFactory, job: ActiveJob): Promise<void> {
+async function runBrowserSync(db: DatabaseSync, createClient: BrowserClientFactory, job: ActiveJob, password = ''): Promise<void> {
   try {
     const client = createClient()
     try {
-      if (await client.login('', '') !== 'OK') throw new Error('请在浏览器中完成教务登录')
+      if (await client.login(job.username, password) !== 'OK') throw new Error('请在浏览器中完成教务登录')
       job.message = null
       await fetchTables(db, client, job)
     } finally {

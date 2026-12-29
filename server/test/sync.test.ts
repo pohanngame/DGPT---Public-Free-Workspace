@@ -6,7 +6,7 @@ import { test } from 'node:test'
 import { buildApp, type BuildAppOptions } from '../src/app.ts'
 import { openDatabase } from '../src/db.ts'
 import type { JwClient } from '../src/sync.ts'
-import { peekSyncJob, resetSyncJobs } from '../src/sync.ts'
+import { peekSyncJob, resetSyncJobs, startSync } from '../src/sync.ts'
 import type { SyncProgress } from '../src/contract.ts'
 
 const SEMESTER = '2026-2027-1'
@@ -93,6 +93,68 @@ const browserRequest = {
   headers: { host: '127.0.0.1:3001', origin: 'http://127.0.0.1:3001' },
 }
 
+const accountRequest = {
+  ...browserRequest, url: '/api/sync/start',
+  payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
+}
+
+test('local account login uses a fresh browser login and never stores the password on the job', { timeout: 3000 }, async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  let restored = false
+  client.restoreSession = async () => { restored = true; return true }
+  let credentials: string[] = []
+  let release!: (value: 'OK') => void
+  let closed = 0
+  await withApp(client, async app => {
+    const started = (await app.inject(accountRequest)).json()
+    assert.equal(started.status, 'RUNNING')
+    assert.deepEqual(credentials, ['test', 'pw'])
+    assert.equal(restored, false)
+    const pending = peekSyncJob(started.jobId)
+    assert.ok(pending)
+    assert.equal('password' in pending, false)
+    assert.match(pending.message ?? '', /专用浏览器/)
+    for (const request of [
+      browserRequest,
+      { ...accountRequest, payload: { ...accountRequest.payload, username: 'other' } },
+      { ...accountRequest, payload: { ...accountRequest.payload, semesterCode: '2025-2026-1' } },
+    ]) {
+      const denied = await app.inject(request)
+      assert.equal(denied.statusCode, 409)
+      assert.ok(!denied.body.includes(started.jobId))
+    }
+    release('OK')
+    assert.equal((await waitUntilSettled(app, started.jobId)).status, 'DONE')
+    assert.equal(closed, 1)
+  }, { browserClient: () => ({
+    ...client,
+    login(username, password) {
+      credentials = [username, password]
+      return new Promise(resolve => { release = resolve })
+    },
+    async close() { closed++ },
+  }) })
+})
+
+test('custom endpoints preserve direct password login and keep manual browser login separate', async () => {
+  const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
+  let opened = false
+  await withApp(client, async app => {
+    assert.deepEqual((await app.inject('/api/sync/browser-available')).json(), {
+      available: true, browserAccountLogin: false,
+    })
+    const started = (await app.inject(accountRequest)).json()
+    assert.equal((await waitUntilSettled(app, started.jobId)).status, 'DONE')
+    assert.equal(opened, false)
+    const manual = (await app.inject(browserRequest)).json()
+    assert.equal((await waitUntilSettled(app, manual.jobId)).status, 'DONE')
+    assert.equal(opened, true)
+  }, {
+    browserAccountLogin: false,
+    browserClient: () => { opened = true; return { ...client, async close() {} } },
+  })
+})
+
 test('only same-origin local JSON requests can open the browser', async () => {
   const client = fakeClient({ teacher: teacherPage([]), tables: {} })
   let opened = false
@@ -102,7 +164,11 @@ test('only same-origin local JSON requests can open the browser', async () => {
       { remoteAddress: '192.0.2.1' }, { headers: { host: 'elsewhere.example' } },
       { headers: { ...browserRequest.headers, origin: 'http://127.0.0.1:3002' } },
       { headers: { ...browserRequest.headers, origin: 'null' } },
-    ]) assert.equal((await app.inject({ ...browserRequest, ...request })).statusCode, 403)
+    ]) {
+      assert.equal((await app.inject({ ...browserRequest, ...request })).statusCode, 403)
+      assert.equal((await app.inject({ ...accountRequest, ...request })).statusCode, 403)
+    }
+    assert.equal((await app.inject({ ...accountRequest, payload: { semesterCode: SEMESTER } })).statusCode, 422)
     for (const payload of [{ semesterCode: ' ' }, { semesterCode: SEMESTER, password: 'secret' }]) {
       assert.equal((await app.inject({ ...browserRequest, payload })).statusCode, 422)
     }
@@ -125,9 +191,7 @@ test('browser sync returns immediately, shares the active job and closes after i
     const progress = await app.inject('/api/sync/' + started.jobId)
     assert.match(progress.json().message, /手机验证/)
     assert.deepEqual((await app.inject(browserRequest)).json(), started)
-    assert.deepEqual((await app.inject({
-      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
-    })).json(), started)
+    assert.equal((await app.inject(accountRequest)).statusCode, 409)
     release('OK')
     const done = await waitUntilSettled(app, started.jobId)
     assert.equal(done.status, 'DONE')
@@ -143,10 +207,8 @@ test('switching from a pending slider to browser login cancels the old challenge
   let cancelled = false
   client.login = async () => ({ code: 'NEED_SLIDER', sign: 'sign', bg: 'bg', piece: 'piece', y: 0 })
   client.cancelLogin = () => { cancelled = true }
-  await withApp(client, async app => {
-    const pending = (await app.inject({
-      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
-    })).json()
+  await withApp(client, async (app, db) => {
+    const pending = await startSync(db, client, accountRequest.payload)
     assert.equal(pending.status, 'NEED_SLIDER')
     const started = (await app.inject(browserRequest)).json()
     assert.equal(started.status, 'RUNNING')
@@ -176,10 +238,8 @@ test('closed browser and empty tables both fail safely without replacing prior d
   const client = fakeClient({ teacher: teacherPage([]), tables: {}, allTeachers: collegeTable('甲') })
   let closed = 0
   await withApp(client, async (app, db) => {
-    const started = await app.inject({
-      method: 'POST', url: '/api/sync/start', payload: { semesterCode: SEMESTER, username: 'test', password: 'pw' },
-    })
-    assert.equal((await waitUntilSettled(app, started.json().jobId)).status, 'DONE')
+    const started = await startSync(db, client, accountRequest.payload)
+    assert.equal((await waitUntilSettled(app, started.jobId)).status, 'DONE')
     client.fetchAllTeachersTable = async () => collegeTable()
     for (const message of [/关闭/, /教师/]) {
       const response = await app.inject({ ...browserRequest, headers: { host: 'localhost:3001' } })
